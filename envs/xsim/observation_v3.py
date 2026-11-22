@@ -56,18 +56,34 @@ GLOBAL_FEATURES = (
     "stdev_outputs", # population stdev of decoded rows across lanes / NUM_ROWS
 )
 
+# Extra features when the env has an isolated-lane table (reward v6), appended after the above.
+ISO_LANE_FEATURES = (
+    "iso_left",      # R_i: isolated cycles this lane still needs / the image's bound (rem0)
+)
+ISO_GLOBAL_FEATURES = (
+    "elapsed",       # cycles so far / (ELAPSED_BOUNDS * bound); 1 = ELAPSED_BOUNDS x the lower bound
+)
+ELAPSED_BOUNDS = 2.0
+
 _F = {name: k for k, name in enumerate(LANE_FEATURES)}
 _G = {name: k for k, name in enumerate(GLOBAL_FEATURES)}
 
 
-def build_observation_space_v3() -> gym.spaces.Dict:
+def _sizes(iso: bool) -> tuple[int, int]:
+    return (len(LANE_FEATURES) + (len(ISO_LANE_FEATURES) if iso else 0),
+            len(GLOBAL_FEATURES) + (len(ISO_GLOBAL_FEATURES) if iso else 0))
+
+
+def build_observation_space_v3(iso: bool = False) -> gym.spaces.Dict:
+    """iso: include ISO_LANE_FEATURES / ISO_GLOBAL_FEATURES (env built with an iso_table)."""
+    n_lane, n_glob = _sizes(iso)
     return gym.spaces.Dict({
         "lanes": gym.spaces.Box(
-            low=np.zeros((NUM_DECODERS, len(LANE_FEATURES)), dtype=np.float32),
-            high=np.ones((NUM_DECODERS, len(LANE_FEATURES)), dtype=np.float32),
+            low=np.zeros((NUM_DECODERS, n_lane), dtype=np.float32),
+            high=np.ones((NUM_DECODERS, n_lane), dtype=np.float32),
             dtype=np.float32,
         ),
-        "globals": gym.spaces.Box(low=0.0, high=1.0, shape=(len(GLOBAL_FEATURES),), dtype=np.float32),
+        "globals": gym.spaces.Box(low=0.0, high=1.0, shape=(n_glob,), dtype=np.float32),
     })
 
 
@@ -81,13 +97,14 @@ def _beat1_type_onehot(queue) -> tuple[float, float, float]:
 
 
 def build_observation_v3(hw_state: dict, cmds: list, lb: LowerBoundTracker, mask: np.ndarray,
-                         throughput: float = 0.0) -> dict:
+                         throughput: float = 0.0, iso: tuple | None = None) -> dict:
     """Call after lb.compute() so lb.rows_popped reflects the current hw_state.
 
     throughput: complete rows produced over the last THROUGHPUT_WINDOW cycles (env-tracked window).
+    iso: (iso_left per lane, cycles so far, bound) to add the isolated-lane features, else None.
     """
-    lanes = np.zeros((NUM_DECODERS, len(LANE_FEATURES)), dtype=np.float32)
-    glob = np.zeros(len(GLOBAL_FEATURES), dtype=np.float32)
+    lanes = np.zeros((NUM_DECODERS, _sizes(iso is not None)[0]), dtype=np.float32)
+    glob = np.zeros(_sizes(iso is not None)[1], dtype=np.float32)
     if lb.n_sent is None or "sub_decoders" not in hw_state:
         return {"lanes": lanes, "globals": glob}
 
@@ -135,6 +152,11 @@ def build_observation_v3(hw_state: dict, cmds: list, lb: LowerBoundTracker, mask
     glob[_G["n_eligible"]] = float(np.count_nonzero(mask[:NUM_DECODERS])) / NUM_DECODERS
     glob[_G["mean_outputs"]] = mean_outputs / NUM_ROWS
     glob[_G["stdev_outputs"]] = stdev_outputs / NUM_ROWS
+    if iso is not None:
+        iso_left, cycles, bound = iso
+        bound = max(bound, 1)
+        lanes[:, len(LANE_FEATURES)] = np.asarray(iso_left, dtype=np.float32) / bound
+        glob[len(GLOBAL_FEATURES)] = cycles / (ELAPSED_BOUNDS * bound)
 
     np.clip(lanes, 0.0, 1.0, out=lanes)
     np.clip(glob, 0.0, 1.0, out=glob)

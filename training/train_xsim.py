@@ -42,20 +42,24 @@ def gae_lambda_arg(text: str) -> float:
         raise argparse.ArgumentTypeError(f"gae_lambda must be in {GAE_LAMBDA_RANGE}, got {value}")
     return value
 
-def make_vec_env(data_dir, sim_dir=None, inflight_gate=None, is_inference=False, backend="xsim"):
+def make_vec_env(data_dir, sim_dir=None, inflight_gate=None, is_inference=False, backend="xsim",
+                 iso_table=None):
     """The wrapped training env: ActionMasker -> Monitor -> DummyVecEnv.
 
     No VecNormalize: observations are hand-scaled to [0, 1] by the observation builder and the
     reward is scaled by the fixed REWARD_SCALE, so no running statistics exist to save or share.
     The Monitor episode reward is (B_left(s_0) - makespan) / REWARD_SCALE with reward v5 (B_left = dense beats
     needed for the image; not comparable with older reward versions).
+    iso_table: isolated_lane_bound.py results JSON -> reward v6 (episode reward = (bound - makespan)
+    / REWARD_SCALE, bound = max(bus0, longest isolated lane)) and the iso observation features.
     """
     # WARNING: Do not vectorize multiple xsim envs unless you duplicate the sim_dir
     # to avoid Vivado file-lock collisions in xsim.dir! (The verilator backend is in-process and
     # has no such limit.)
     def make_env():
         env = DecoderEnvXSim(data_dir=data_dir, sim_dir=sim_dir, is_inference=is_inference,
-                             inflight_gate=inflight_gate, backend=backend)
+                             inflight_gate=inflight_gate, backend=backend,
+                             reward_version=6 if iso_table else None, iso_table=iso_table)
         env = ActionMasker(env, mask_fn)
         return Monitor(env)
 
@@ -237,10 +241,15 @@ def main():
                     help="Evaluate makespan every N episodes and keep models/best.zip "
                          "(default 25 with --init-from / --kl-prior, else off)")
     ap.add_argument('--eval-episodes', type=int, default=2)
+    ap.add_argument('--iso-table', type=str, default=None,
+                    help="isolated_lane_bound.py results JSON for --data-dir (same gate): use reward v6 "
+                         "and add the iso_left / elapsed observation features")
     args = ap.parse_args()
     if args.backend == 'xsim' and not args.sim_dir:
         ap.error("--backend xsim needs --sim-dir")
     warm_start = bool(args.init_from or args.kl_prior)
+    if args.iso_table and warm_start:
+        ap.error("--iso-table changes the observation space; the BC policies use the default one")
     eval_every = args.eval_every if args.eval_every is not None else (25 if warm_start else 0)
     if warm_start and not args.tb_gate:
         print("[train_xsim] WARNING: --init-from / --kl-prior without --tb-gate: the BC policy was trained "
@@ -261,7 +270,7 @@ def main():
     print(f"Initializing {args.backend} Hardware-in-the-Loop Environment...")
     vec_env = make_vec_env(args.data_dir, args.sim_dir,
                            inflight_gate=TB_INFLIGHT_GATE if args.tb_gate else None,
-                           backend=args.backend)
+                           backend=args.backend, iso_table=args.iso_table)
 
     # --- 2. Callbacks Setup ---
     stats_cb = HwEpisodeStatsCallback(log_file)

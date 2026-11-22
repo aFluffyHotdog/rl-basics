@@ -41,13 +41,15 @@ from .protocol import IDLE_ACTION, encode_beat, pack_payload, parse_obs_line
 from .reward import LowerBoundTracker
 from .reward_v4 import reward_v4
 from .reward_v5 import reward_v5
+from .reward_v6 import IsolatedLaneTable, reward_v6
 from .sim_client import XSimClient
 
 
 class DecoderEnvXSim(gym.Env):
     def __init__(self, data_dir: str, sim_dir: str | None = None, is_inference: bool = False,
                  inflight_gate: int | None = None, backend: str = "xsim",
-                 log_rtl_stop: bool = True):
+                 log_rtl_stop: bool = True, reward_version: int | None = None,
+                 iso_table: str | Path | None = None):
         """Hardware-in-the-loop decoder scheduling env.
 
         Each RL step is one real scheduling decision: after the chosen beat is sent, the env
@@ -57,7 +59,11 @@ class DecoderEnvXSim(gym.Env):
         (TB_INFLIGHT_GATE = the v20 testbench packer's rule). None = CMD FIFO depth only.
         backend: "xsim" (live Vivado, needs sim_dir) or "verilator" (in-process decomp_sim
         extension, no sim_dir; an RTL assertion ends the episode as a failure).
-        log_rtl_stop: print a line when the RTL stops (False for searches that expect many stops)."""
+        log_rtl_stop: print a line when the RTL stops (False for searches that expect many stops).
+        reward_version: 4, 5 or 6 (default REWARD_VERSION). 6 needs iso_table.
+        iso_table: isolated_lane_bound.py results JSON (with iso_send_cycles) for this data dir,
+        measured with the same inflight_gate. Enables reward v6 and adds the iso_left / elapsed
+        features to the observation (a different observation space from the default one)."""
         super().__init__()
         if backend not in ("xsim", "verilator"):
             raise ValueError(f"backend must be 'xsim' or 'verilator', got {backend!r}")
@@ -65,6 +71,13 @@ class DecoderEnvXSim(gym.Env):
         self.log_rtl_stop = log_rtl_stop
         self.inflight_gate = inflight_gate
         self.data_dir = Path(data_dir).resolve()
+        self.reward_version = REWARD_VERSION if reward_version is None else reward_version
+        if self.reward_version not in (4, 5, 6):
+            raise ValueError(f"reward_version must be 4, 5 or 6, got {self.reward_version}")
+        if self.reward_version == 6 and iso_table is None:
+            raise ValueError("reward v6 needs iso_table (results JSON from isolated_lane_bound.py)")
+        self.iso_table = IsolatedLaneTable(iso_table, inflight_gate) if iso_table is not None else None
+        self._iso_left = None   # per lane iso_left arrays of the current image (reward v6)
         self.sim_dir = Path(sim_dir).resolve() if sim_dir else None
         self.run_dir = self.sim_dir / "xsim_run" / "run" if self.sim_dir else None
         self.dataset_pool = load_dataset_pool(self.data_dir, is_inference)
@@ -72,7 +85,7 @@ class DecoderEnvXSim(gym.Env):
         # Action Space: 0-7 (Regular), 8 (Yield Bus / NO_OP)
         self.action_space = gym.spaces.Discrete(NUM_ACTIONS)
         # Observation Space combining live hardware state and input lookahead
-        self.observation_space = build_observation_space_v3()
+        self.observation_space = build_observation_space_v3(iso=self.iso_table is not None)
 
         if backend == "verilator":
             from .verilator_backend import load_verilator_module, make_verilator_client
@@ -107,6 +120,7 @@ class DecoderEnvXSim(gym.Env):
             selected_idx = self.np_random.integers(0, len(self.dataset_pool))
         selected_stem_path, selected_dataset = self.dataset_pool[selected_idx]
         self.current_sample_name = str(selected_stem_path.relative_to(self.data_dir))
+        self.current_image = selected_stem_path.parent.parent.name   # <image>/beats_hex/<stem>
 
         self.cmds = [deque(list(queue)) for queue in selected_dataset]
         self._mask_cache = None
@@ -145,6 +159,9 @@ class DecoderEnvXSim(gym.Env):
         self._last_cycles_elapsed = 0
         self.episode_reward_sum = 0.0
         self._beats_left0 = self._prev_beats_left = self._beats_left_total()   # reward v5 potential
+        if self.iso_table is not None:   # reward v6 potential; rem0 = the image's lower bound
+            self._iso_left = self.iso_table.lookup(self.current_image, self.lb.groups_total)
+            self._rem0 = self._prev_rem = self._remaining_estimate()
 
         # Start the episode at a real decision point: skip any leading not-ready cycles.
         self._skip_until_ready()
@@ -194,12 +211,17 @@ class DecoderEnvXSim(gym.Env):
             self.completed_images += 1
 
         reward = self._reward()
-        if terminated and REWARD_VERSION == 5:
+        if terminated and self.reward_version == 6:
+            # Shaping telescopes: sum r = (rem(s_0) - rem(s_end) - makespan) / REWARD_SCALE
+            expected = (self._rem0 - self._prev_rem - self.cycles) / REWARD_SCALE
+            assert abs(self.episode_reward_sum - expected) < 1e-6, (
+                f"episode reward {self.episode_reward_sum} != (rem0 - rem_end - makespan)/REWARD_SCALE {expected}")
+        elif terminated and self.reward_version == 5:
             # Shaping telescopes: sum r = (B_left(s_0) - B_left(s_end) - makespan) / REWARD_SCALE
             expected = (self._beats_left0 - self._prev_beats_left - self.cycles) / REWARD_SCALE
             assert abs(self.episode_reward_sum - expected) < 1e-6, (
                 f"episode reward {self.episode_reward_sum} != (B0 - B_end - makespan)/REWARD_SCALE {expected}")
-        elif terminated and REWARD_VERSION == 4 and REWARD_ALPHA == 0.0:
+        elif terminated and self.reward_version == 4 and REWARD_ALPHA == 0.0:
             expected = -self.cycles / REWARD_SCALE
             assert abs(self.episode_reward_sum - expected) < 1e-6, (
                 f"episode reward {self.episode_reward_sum} != -makespan/REWARD_SCALE {expected}")
@@ -415,9 +437,18 @@ class DecoderEnvXSim(gym.Env):
         """B_left(s): dense beats still needed to send what is left, summed over lanes."""
         return sum(self.lb.beats_left(i) for i in range(NUM_DECODERS))
 
+    def _iso_left_lane(self, i: int) -> int:
+        """R_i(s): isolated cycles lane i still needs from its current number of groups sent."""
+        return int(self._iso_left[i][self.lb.n_sent[i]])
+
+    def _remaining_estimate(self) -> int:
+        """rem(s) = max(B_left(s), max_i R_i(s)), the reward v6 potential (in cycles)."""
+        return max(self._beats_left_total(), max(self._iso_left_lane(i) for i in range(NUM_DECODERS)))
+
     def _reward(self) -> float:
         """Reward v5 (default): -cycles since the previous env step (incl. skipped cycles) plus the
-        drop in B_left over the step, all / REWARD_SCALE. REWARD_VERSION = 4 gives the old reward
+        drop in B_left over the step, all / REWARD_SCALE. Version 6 uses the drop in
+        rem(s) = max(B_left, max_i R_i) instead (reward_v6.py); version 4 gives the old reward
         (-cycles + alpha * new rows).
 
         The row counter is advanced in _tick (once per cycle), so this just reads it."""
@@ -427,7 +458,11 @@ class DecoderEnvXSim(gym.Env):
         self._last_step_rows = self._prev_total_rows
         self._last_cycles_elapsed = cycles_elapsed
         beats_now = self._beats_left_total()
-        if REWARD_VERSION == 5:
+        if self.reward_version == 6:
+            rem_now = self._remaining_estimate()
+            reward = reward_v6(cycles_elapsed, self._prev_rem, rem_now)
+            self._prev_rem = rem_now
+        elif self.reward_version == 5:
             reward = reward_v5(cycles_elapsed, self._prev_beats_left, beats_now)
         else:
             reward = reward_v4(cycles_elapsed, rows_done_delta, REWARD_ALPHA)
@@ -436,8 +471,11 @@ class DecoderEnvXSim(gym.Env):
         return reward
 
     def _get_obs(self):
+        iso = None
+        if self.iso_table is not None and self._iso_left is not None:
+            iso = ([self._iso_left_lane(i) for i in range(NUM_DECODERS)], self.cycles, self._rem0)
         return build_observation_v3(self.hw_state, self.cmds, self.lb, self.action_masks(),
-                                    sum(self.throughput_window))
+                                    sum(self.throughput_window), iso=iso)
 
     def _get_info(self, terminated: bool, slots_used: int) -> dict:
         info = {
@@ -455,6 +493,7 @@ class DecoderEnvXSim(gym.Env):
             "lb_bus0": self.lb.bus0,
             "lb_work0": self.lb.work0_max,
             "lb_work0_lane": self.lb.work0_lane,
+            "iso_bound": self._rem0 if self.iso_table is not None else None,   # max(bus0, longest isolated lane)
             "lane_mismatches": self._delta("lane_mismatches"),
             "tailbusy_hits": self._delta("tailbusy_hits"),
             "cmd_overcommit": self._delta("cmd_overcommit"),
