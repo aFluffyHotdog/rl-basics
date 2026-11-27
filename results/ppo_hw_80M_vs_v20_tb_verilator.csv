@@ -1,0 +1,7 @@
+sample,v20_tb_cycles,ppo_80M_cycles,delta_cycles,delta_pct
+11_lantern,2410,2547,137,5.7
+12_tulip,2160,2169,9,0.4
+13_number,1506,1503,-3,-0.2
+14_items,3112,3221,109,3.5
+15_maple,2162,2200,38,1.8
+16_road,2647,2965,318,12.0
